@@ -1,0 +1,463 @@
+{
+  "name": "AI Lead Triage (Webhook -> LLM Classify -> Route -> Notify)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-triage",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "a1",
+      "name": "Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalise whatever the form/CRM sent into one clean shape.\nconst raw = $input.first().json.body ?? $input.first().json;\nconst lead = {\n  name: String(raw.name ?? '').trim(),\n  email: String(raw.email ?? '').trim().toLowerCase(),\n  phone: String(raw.phone ?? '').trim(),\n  company: String(raw.company ?? '').trim(),\n  message: String(raw.message ?? '').trim(),\n  source: String(raw.source ?? 'webhook'),\n  received_at: new Date().toISOString(),\n};\nconst emailOk = /^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(lead.email);\nif (!lead.name || !emailOk) {\n  // Route bad payloads to the error branch instead of crashing the run.\n  return [{ json: { ...lead, valid: false, error: 'missing name or invalid email' } }];\n}\nreturn [{ json: { ...lead, valid: true } }];"
+      },
+      "id": "a2",
+      "name": "Normalize & Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a3",
+      "name": "Valid Lead?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.deepseek.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'deepseek-chat', temperature: 0, messages: [ { role: 'system', content: 'You triage sales leads. Reply with a single JSON object only: {\"label\":\"hot|warm|cold\",\"reason\":\"short reason\",\"next_action\":\"short next step\"}. Hot = clear buying intent/budget/timeline. Warm = interested, needs nurturing. Cold = vague, student, job-seeker or spam.' }, { role: 'user', content: 'Name: ' + $json.name + '\\nCompany: ' + $json.company + '\\nMessage: ' + $json.message } ] }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a4",
+      "name": "LLM Classify (HTTP)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the model reply defensively: models sometimes wrap JSON in fences.\nconst lead = $('Normalize & Validate').first().json;\nlet label = 'warm', reason = 'fallback: could not parse model reply', next_action = 'manual review';\ntry {\n  let text = $input.first().json.choices[0].message.content.trim();\n  text = text.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();\n  const parsed = JSON.parse(text);\n  if (['hot','warm','cold'].includes(parsed.label)) label = parsed.label;\n  reason = String(parsed.reason ?? reason);\n  next_action = String(parsed.next_action ?? next_action);\n} catch (e) { /* keep safe defaults above */ }\nreturn [{ json: { ...lead, label, reason, next_action } }];"
+      },
+      "id": "a5",
+      "name": "Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "s1",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "hot",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "hot"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "s2",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "warm",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "warm"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "s3",
+                    "leftValue": "={{ $json.label }}",
+                    "rightValue": "cold",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "cold"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a6",
+      "name": "Route by Label",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f1",
+              "name": "crm_action",
+              "value": "create_deal_and_task_today",
+              "type": "string"
+            },
+            {
+              "id": "f2",
+              "name": "sla",
+              "value": "contact within 1 business hour",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a7",
+      "name": "Log Hot Lead (CRM/Sheet)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f3",
+              "name": "crm_action",
+              "value": "add_to_nurture_sequence",
+              "type": "string"
+            },
+            {
+              "id": "f4",
+              "name": "sla",
+              "value": "follow up within 2 business days",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a8",
+      "name": "Log Warm Lead (Nurture)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f5",
+              "name": "crm_action",
+              "value": "archive_with_reason",
+              "type": "string"
+            },
+            {
+              "id": "f6",
+              "name": "sla",
+              "value": "no immediate follow-up",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a9",
+      "name": "Log Cold Lead (Archive)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/REPLACE/WITH/YOUR/WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: ':inbox_tray: New ' + $json.label.toUpperCase() + ' lead: ' + $json.name + ' (' + $json.email + ') \u2014 ' + $json.reason + ' | Next: ' + $json.next_action }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "a10",
+      "name": "Notify Team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f7",
+              "name": "crm_action",
+              "value": "quarantine_invalid_payload",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a11",
+      "name": "Log Invalid Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        660,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Lead Triage \u2014 setup & error handling\n\n1. **Credentials**: create an *HTTP Header Auth* credential (`Authorization: Bearer <API key>`) and attach it to **LLM Classify (HTTP)**. Swap the URL/model to use OpenAI, Anthropic or Gemini instead of DeepSeek if you prefer \u2014 only the request/response shape changes.\n2. **Replace placeholders**: the Slack webhook URL in **Notify Team**, and swap the three *Log \u2026 Lead* Set nodes for your real Google Sheets / HubSpot / CRM nodes (the fields they set show what to write).\n3. **Error handling**: invalid payloads are quarantined by **Valid Lead?** instead of crashing; an unparseable model reply falls back to `warm` + manual review in **Parse Classification**. For production, also set this workflow's *Error Workflow* (Settings) to one that alerts you on any node failure, and enable retries on the HTTP nodes.\n4. **Test**: activate, POST `{\"name\":\"Ada\",\"email\":\"ada@example.com\",\"company\":\"Acme\",\"message\":\"We need pricing this week\"}` to the webhook URL.",
+        "height": 420,
+        "width": 520,
+        "color": 4
+      },
+      "id": "a12",
+      "name": "Setup Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        560
+      ]
+    }
+  ],
+  "connections": {
+    "Lead Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Validate": {
+      "main": [
+        [
+          {
+            "node": "Valid Lead?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Lead?": {
+      "main": [
+        [
+          {
+            "node": "LLM Classify (HTTP)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Invalid Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Classify (HTTP)": {
+      "main": [
+        [
+          {
+            "node": "Parse Classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Classification": {
+      "main": [
+        [
+          {
+            "node": "Route by Label",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Label": {
+      "main": [
+        [
+          {
+            "node": "Log Hot Lead (CRM/Sheet)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Warm Lead (Nurture)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Cold Lead (Archive)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Hot Lead (CRM/Sheet)": {
+      "main": [
+        [
+          {
+            "node": "Notify Team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Warm Lead (Nurture)": {
+      "main": [
+        [
+          {
+            "node": "Notify Team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Cold Lead (Archive)": {
+      "main": [
+        [
+          {
+            "node": "Notify Team",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
